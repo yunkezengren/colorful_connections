@@ -4,6 +4,127 @@ import os
 
 # 全局变量初始化
 _loading_settings = False
+_AUTOSAVE_DELAY = 0.25
+_pending_save_settings = None
+_autosave_timer_registered = False
+
+
+def _safe_get_scene(prefer_context=True):
+    scene = None
+    if prefer_context:
+        try:
+            if hasattr(bpy, 'context') and hasattr(bpy.context, 'scene'):
+                scene = bpy.context.scene
+        except Exception:
+            scene = None
+
+    if scene and hasattr(scene, 'colorful_connections_settings'):
+        return scene
+
+    try:
+        if hasattr(bpy, 'data') and hasattr(bpy.data, 'scenes') and bpy.data.scenes:
+            for candidate in bpy.data.scenes:
+                if hasattr(candidate, 'colorful_connections_settings'):
+                    return candidate
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_default_gradient_colors(settings):
+    try:
+        if len(settings.gradient_colors) == 0:
+            settings.gradient_color_count = 5
+            settings._update_color_count()
+    except (AttributeError, RuntimeError, ReferenceError) as e:
+        print(f"设置gradient_color_count失败: {e}")
+
+    try:
+        if len(settings.field_gradient_colors) == 0:
+            settings.field_gradient_color_count = 5
+            settings._update_field_color_count()
+    except (AttributeError, RuntimeError, ReferenceError) as e:
+        print(f"设置field_gradient_color_count失败: {e}")
+
+    try:
+        if len(settings.endpoint_gradient_colors) == 0:
+            settings.endpoint_gradient_color_count = 5
+            settings._update_endpoint_color_count()
+    except (AttributeError, RuntimeError, ReferenceError) as e:
+        print(f"设置endpoint_gradient_color_count失败: {e}")
+
+
+def _apply_initial_preset_if_needed(settings):
+    try:
+        if len(settings.gradient_presets) == 0 or len(settings.gradient_colors) != 0:
+            return
+
+        preset_to_apply = None
+        preset_index_to_use = -1
+
+        last_applied = getattr(settings, 'last_applied_preset_index', -1)
+        if last_applied >= 0 and last_applied < len(settings.gradient_presets):
+            preset_index_to_use = last_applied
+            preset_to_apply = settings.gradient_presets[last_applied]
+            settings.active_preset_index = last_applied
+        elif settings.active_preset_index >= 0 and settings.active_preset_index < len(settings.gradient_presets):
+            preset_index_to_use = settings.active_preset_index
+            preset_to_apply = settings.gradient_presets[settings.active_preset_index]
+        else:
+            preset_index_to_use = 0
+            preset_to_apply = settings.gradient_presets[0]
+            settings.active_preset_index = 0
+
+        if not preset_to_apply:
+            return
+
+        settings.gradient_colors.clear()
+        for preset_color in preset_to_apply.colors:
+            new_color = settings.gradient_colors.add()
+            new_color.color = preset_color.color[:]
+            new_color.alpha = getattr(preset_color, 'alpha', 1.0)
+        settings.gradient_color_count = len(preset_to_apply.colors)
+        settings.active_preset_index = preset_index_to_use
+        settings.last_applied_preset_index = preset_index_to_use
+        print(f"已自动应用预设: {preset_to_apply.name} (索引: {preset_index_to_use})")
+    except (AttributeError, RuntimeError, ReferenceError) as e:
+        print(f"处理预设失败: {e}")
+    except Exception as e:
+        print(f"自动应用预设失败: {e}")
+        import traceback
+        traceback.print_exc()
+
+
+def _initialize_scene_settings(scene=None):
+    if scene is None:
+        scene = _safe_get_scene()
+    if not scene or not hasattr(scene, 'colorful_connections_settings'):
+        return False
+
+    try:
+        _ = scene.name
+        settings = scene.colorful_connections_settings
+    except (AttributeError, RuntimeError, ReferenceError) as e:
+        print(f"场景不可访问: {e}")
+        return False
+
+    try:
+        load_presets_from_file(settings)
+    except Exception as e:
+        print(f"加载预设失败: {e}")
+        import traceback
+        traceback.print_exc()
+
+    try:
+        load_global_settings(settings)
+    except Exception as e:
+        print(f"加载全局设置失败: {e}")
+        import traceback
+        traceback.print_exc()
+
+    _ensure_default_gradient_colors(settings)
+    _apply_initial_preset_if_needed(settings)
+    return True
 
 # 获取全局设置文件路径
 def get_settings_filepath():
@@ -133,23 +254,28 @@ def _save_global_settings_internal(settings):
             'trace_mode': settings.trace_mode,
             'flow_direction': settings.flow_direction,
             'lock_flow': settings.lock_flow,
-            
+
             # 颜色设置
+            'enable_type_based_colors': settings.enable_type_based_colors,
             'connection_color_type': settings.connection_color_type,
             'gradient_color_count': settings.gradient_color_count,
             'gradient_colors': [],
             'field_gradient_color_count': getattr(settings, 'field_gradient_color_count', 5),
             'field_gradient_colors': [],
-            
+            'endpoint_gradient_color_count': getattr(settings, 'endpoint_gradient_color_count', 5),
+            'endpoint_gradient_colors': [],
+
             # 外观设置
             'animation_speed': settings.animation_speed,
             'line_thickness': settings.line_thickness,
             'node_border_thickness': settings.node_border_thickness,
+            'endpoint_overlay_size': getattr(settings, 'endpoint_overlay_size', 1.0),
+            'endpoint_overlay_thickness': getattr(settings, 'endpoint_overlay_thickness', 0.78),
             'enable_colorful_connections': settings.enable_colorful_connections,
             'overall_opacity': getattr(settings, 'overall_opacity', 1.0),
             'backing_color_rgb': list(getattr(settings, 'backing_color_rgb', (0.0, 0.0, 0.0))),
             'backing_color_alpha': getattr(settings, 'backing_color_alpha', 0.55),
-            
+
             # 预设相关
             'active_preset_index': settings.active_preset_index,
             'last_applied_preset_index': getattr(settings, 'last_applied_preset_index', -1),
@@ -168,6 +294,13 @@ def _save_global_settings_internal(settings):
                 'color': list(color_item.color[:3]),
                 'alpha': getattr(color_item, 'alpha', 1.0)
             })
+
+        # 保存端点空心罩颜色配置
+        for color_item in getattr(settings, 'endpoint_gradient_colors', []):
+            settings_data['endpoint_gradient_colors'].append({
+                'color': list(color_item.color[:3]),
+                'alpha': getattr(color_item, 'alpha', 1.0)
+            })
         
         filepath = get_settings_filepath()
         with open(filepath, 'w', encoding='utf-8') as f:
@@ -182,7 +315,7 @@ def _save_global_settings_internal(settings):
 # 从文件加载全局设置
 def load_global_settings(settings):
     """从JSON文件加载全局设置（安全版本，检查上下文可写性）"""
-    global _loading_settings
+    global _loading_settings, _pending_save_settings
     
     # 检查 settings 是否有效
     if not settings:
@@ -217,6 +350,8 @@ def load_global_settings(settings):
             settings.lock_flow = settings_data['lock_flow']
         
         # 加载颜色设置
+        if 'enable_type_based_colors' in settings_data:
+            settings.enable_type_based_colors = settings_data['enable_type_based_colors']
         if 'connection_color_type' in settings_data:
             # 兼容旧数据：如果是RAINBOW，改为CUSTOM
             color_type = settings_data['connection_color_type']
@@ -261,6 +396,25 @@ def load_global_settings(settings):
                         settings.field_gradient_color_count = settings_data['field_gradient_color_count']
                 except:
                     pass
+
+        # 加载端点空心罩颜色列表
+        if 'endpoint_gradient_color_count' in settings_data:
+            settings.endpoint_gradient_color_count = settings_data['endpoint_gradient_color_count']
+        if 'endpoint_gradient_colors' in settings_data:
+            try:
+                settings.endpoint_gradient_colors.clear()
+                for color_data in settings_data['endpoint_gradient_colors']:
+                    color_item = settings.endpoint_gradient_colors.add()
+                    color_rgb = color_data.get('color', [0.0, 0.5, 1.0])
+                    color_item.color = (color_rgb[0], color_rgb[1], color_rgb[2])
+                    color_item.alpha = color_data.get('alpha', 1.0)
+            except Exception as e:
+                print(f"加载端点空心罩颜色列表失败: {e}")
+                try:
+                    if 'endpoint_gradient_color_count' in settings_data:
+                        settings.endpoint_gradient_color_count = settings_data['endpoint_gradient_color_count']
+                except:
+                    pass
         
         # 加载外观设置
         if 'animation_speed' in settings_data:
@@ -269,6 +423,10 @@ def load_global_settings(settings):
             settings.line_thickness = settings_data['line_thickness']
         if 'node_border_thickness' in settings_data:
             settings.node_border_thickness = settings_data['node_border_thickness']
+        if 'endpoint_overlay_size' in settings_data:
+            settings.endpoint_overlay_size = settings_data['endpoint_overlay_size']
+        if 'endpoint_overlay_thickness' in settings_data:
+            settings.endpoint_overlay_thickness = settings_data['endpoint_overlay_thickness']
         if 'enable_colorful_connections' in settings_data:
             settings.enable_colorful_connections = settings_data['enable_colorful_connections']
         if 'overall_opacity' in settings_data:
@@ -309,6 +467,7 @@ def load_global_settings(settings):
         traceback.print_exc()
     finally:
         _loading_settings = False
+        _pending_save_settings = None
 
 # 从文件加载预设
 def load_presets_from_file(settings):
@@ -370,19 +529,75 @@ class UI_UL_gradient_preset_list(bpy.types.UIList):
             layout.alignment = 'CENTER'
             layout.label(text="", icon='PRESET')
 
-# 辅助函数：颜色更新回调（不再自动保存）
-def _gradient_color_update(self, context):
-    """颜色更新时的回调（不自动保存）"""
-    pass
+# 辅助函数：自动保存当前设置
 
-# 强制更新重绘的函数
+def _get_settings_from_context(context=None):
+    try:
+        ctx = context or bpy.context
+        scene = getattr(ctx, 'scene', None)
+        if scene and hasattr(scene, 'colorful_connections_settings'):
+            return scene.colorful_connections_settings
+    except Exception:
+        pass
+    return None
+
+
+def _flush_pending_settings_save():
+    global _pending_save_settings, _autosave_timer_registered
+    _autosave_timer_registered = False
+
+    if _loading_settings:
+        return None
+
+    settings = _pending_save_settings
+    _pending_save_settings = None
+    if settings is None:
+        return None
+
+    try:
+        _ = settings.enable_colorful_connections
+    except (AttributeError, RuntimeError, ReferenceError):
+        return None
+
+    _save_global_settings_internal(settings)
+    return None
+
+def _autosave_settings(context=None):
+    global _loading_settings, _pending_save_settings, _autosave_timer_registered
+    if _loading_settings:
+        return
+
+    settings = _get_settings_from_context(context)
+    if settings is None:
+        return
+
+    _pending_save_settings = settings
+    if _autosave_timer_registered:
+        return
+
+    bpy.app.timers.register(_flush_pending_settings_save, first_interval=_AUTOSAVE_DELAY)
+    _autosave_timer_registered = True
+
+
+def _gradient_color_update(self, context):
+    """颜色更新时的回调"""
+    _force_redraw_update()
+    _autosave_settings(context)
+
+
+def _save_and_redraw_update(self, context):
+    _force_redraw_update()
+    _autosave_settings(context)
+
 def _force_redraw_update():
     """当底层背景颜色改变时，强制触发重绘"""
     try:
-        for area in bpy.context.screen.areas:
-            if area.type == 'NODE_EDITOR':
-                area.tag_redraw()
-    except:
+        for wm in bpy.data.window_managers:
+            for window in wm.windows:
+                for area in window.screen.areas:
+                    if area.type == 'NODE_EDITOR':
+                        area.tag_redraw()
+    except Exception:
         pass  # 如果context不可用，忽略错误
 
 # 预设方案数据结构
@@ -393,14 +608,16 @@ class GradientColorItem(bpy.types.PropertyGroup):
         subtype='COLOR',
         default=(1.0, 1.0, 1.0),
         min=0.0, max=1.0,
-        size=3  # RGB only
+        size=3,  # RGB only
+        update=_gradient_color_update
     )
     alpha: bpy.props.FloatProperty(
         name="透明度",
         description="该颜色的透明度（0.0=完全透明，1.0=完全不透明）",
         default=1.0,
         min=0.0,
-        max=1.0
+        max=1.0,
+        update=_gradient_color_update
     )
 
 class GradientPreset(bpy.types.PropertyGroup):
@@ -420,7 +637,8 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
             ('ALL_SELECTED', '所有选中', '显示所有被选中节点的连线'),
             ('ACTIVE_FLOW', '活动节点流', '仅显示当前活动节点的数据流向'),
         ],
-        default='ACTIVE_FLOW'
+        default='ACTIVE_FLOW',
+        update=_save_and_redraw_update
     )
     
     flow_direction: bpy.props.EnumProperty(
@@ -431,19 +649,22 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
             ('UPSTREAM', '向上追溯 (输入)', '仅显示数据的来源'),
             ('DOWNSTREAM', '向下传递 (输出)', '仅显示数据被哪里使用了'),
         ],
-        default='BOTH'
+        default='BOTH',
+        update=_save_and_redraw_update
     )
     
     lock_flow: bpy.props.BoolProperty(
         name="固定当前流",
         description="勾选后固定当前显示的流，不会随活动节点变化而刷新。取消勾选后恢复自动刷新",
-        default=False
+        default=False,
+        update=_save_and_redraw_update
     )
     
     enable_type_based_colors: bpy.props.BoolProperty(
         name="根据数据类型着色",
         description="启用后，不同数据类型的连线会使用不同的色相偏移，便于区分数据类型",
-        default=False
+        default=False,
+        update=_save_and_redraw_update
     )
     
     # 移除彩虹色选项，只保留自定义（但保留属性以兼容旧数据）
@@ -453,7 +674,8 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         items=[
             ('CUSTOM', '自定义', '使用自定义渐变色显示连线'),
         ],
-        default='CUSTOM'
+        default='CUSTOM',
+        update=_save_and_redraw_update
     )
     
     # --- 动态颜色系统：Constant（常量）类型 ---
@@ -477,10 +699,23 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         max=10,
         update=lambda self, context: self._update_field_color_count_and_save(context)
     )
+
+    # --- 动态颜色系统：端点空心罩 ---
+    endpoint_gradient_colors: bpy.props.CollectionProperty(type=GradientColorItem)
+    endpoint_gradient_color_count: bpy.props.IntProperty(
+        name="端点颜色数量",
+        description="端点空心罩渐变中使用的颜色数量",
+        default=5,
+        min=2,
+        max=10,
+        update=lambda self, context: self._update_endpoint_color_count_and_save(context)
+    )
     
     def _update_color_count_and_save(self, context):
-        """更新常量颜色数量（不自动保存）"""
+        """更新常量颜色数量并保存"""
         self._update_color_count()
+        _force_redraw_update()
+        _autosave_settings(context)
     
     def _update_color_count(self):
         """更新常量颜色数量时，确保集合中有足够的颜色项"""
@@ -516,20 +751,22 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
             pass
     
     def _update_field_color_count_and_save(self, context):
-        """更新域颜色数量（不自动保存）"""
+        """更新域颜色数量并保存"""
         self._update_field_color_count()
-    
+        _force_redraw_update()
+        _autosave_settings(context)
+
     def _update_field_color_count(self):
         """更新域颜色数量时，确保集合中有足够的颜色项"""
         # 关键修复：添加 try-except 块以防止在文件加载期间修改 ID 数据
         try:
             target_count = self.field_gradient_color_count
             current_count = len(self.field_gradient_colors)
-            
+
             # 如果数量减少，只保留前N个
             while len(self.field_gradient_colors) > target_count:
                 self.field_gradient_colors.remove(len(self.field_gradient_colors) - 1)
-            
+
             # 如果数量增加，添加默认颜色（紫色系，用于区分Field）
             while len(self.field_gradient_colors) < target_count:
                 item = self.field_gradient_colors.add()
@@ -550,6 +787,38 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         except AttributeError:
             # 如果在文件加载期间触发，Blender禁止修改ID类，直接忽略
             pass
+
+    def _update_endpoint_color_count_and_save(self, context):
+        """更新端点空心罩颜色数量并保存"""
+        self._update_endpoint_color_count()
+        _force_redraw_update()
+        _autosave_settings(context)
+
+    def _update_endpoint_color_count(self):
+        """更新端点空心罩颜色数量时，确保集合中有足够的颜色项"""
+        try:
+            target_count = self.endpoint_gradient_color_count
+
+            while len(self.endpoint_gradient_colors) > target_count:
+                self.endpoint_gradient_colors.remove(len(self.endpoint_gradient_colors) - 1)
+
+            while len(self.endpoint_gradient_colors) < target_count:
+                item = self.endpoint_gradient_colors.add()
+                idx = len(self.endpoint_gradient_colors) - 1
+                defaults = [
+                    (0.0, 0.5, 1.0),
+                    (0.0, 1.0, 0.8),
+                    (1.0, 1.0, 0.0),
+                    (1.0, 0.5, 0.0),
+                    (1.0, 0.0, 0.5),
+                ]
+                if idx < len(defaults):
+                    item.color = defaults[idx]
+                else:
+                    item.color = (1.0, 1.0, 1.0)
+                item.alpha = 1.0
+        except AttributeError:
+            pass
     
     # --- 预设系统 ---
     gradient_presets: bpy.props.CollectionProperty(type=GradientPreset)
@@ -561,7 +830,8 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         description="设置颜色流动动画的速度",
         default=2.0,
         min=0.1,
-        max=10.0
+        max=10.0,
+        update=_save_and_redraw_update
     )
     
     line_thickness: bpy.props.FloatProperty(
@@ -569,21 +839,42 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         description="设置连线的粗细程度",
         default=5.0,
         min=1.0,
-        max=20.0
+        max=20.0,
+        update=_save_and_redraw_update
     )
 
     node_border_thickness: bpy.props.FloatProperty(
         name="节点边框粗细",
-        description="设置节点彩色边框的粗细程度",
+        description="设置节点边框的粗细程度",
         default=3.0,
         min=1.0,
-        max=20.0
+        max=20.0,
+        update=_save_and_redraw_update
     )
-    
+
+    endpoint_overlay_size: bpy.props.FloatProperty(
+        name="端点尺寸",
+        description="调整端点空心罩的整体尺寸",
+        default=1.0,
+        min=0.1,
+        max=1.4,
+        update=_save_and_redraw_update
+    )
+
+    endpoint_overlay_thickness: bpy.props.FloatProperty(
+        name="端点粗细",
+        description="调整端点空心罩的描边粗细",
+        default=0.78,
+        min=0.35,
+        max=1.4,
+        update=_save_and_redraw_update
+    )
+
     enable_colorful_connections: bpy.props.BoolProperty(
         name="启用彩色连线",
         description="启用或禁用彩色连线功能",
-        default=True
+        default=True,
+        update=_save_and_redraw_update
     )
     
     overall_opacity: bpy.props.FloatProperty(
@@ -591,7 +882,8 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         description="调整所有绘制元素的透明度（0.0=完全透明，1.0=完全不透明）",
         default=1.0,
         min=0.0,
-        max=1.0
+        max=1.0,
+        update=_save_and_redraw_update
     )
     
     backing_color_rgb: bpy.props.FloatVectorProperty(
@@ -601,7 +893,7 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         default=(0.0, 0.0, 0.0),
         min=0.0, max=1.0,
         size=3,  # RGB only
-        update=lambda self, context: _force_redraw_update()
+        update=_save_and_redraw_update
     )
     
     backing_color_alpha: bpy.props.FloatProperty(
@@ -611,7 +903,7 @@ class ColorfulConnectionsSettings(bpy.types.PropertyGroup):
         min=0.0,
         max=1.0,
         subtype='FACTOR',
-        update=lambda self, context: _force_redraw_update()
+        update=_save_and_redraw_update
     )
 
 # 操作符：保存预设
@@ -641,7 +933,8 @@ class NODE_OT_save_gradient_preset(bpy.types.Operator):
         
         # 保存到文件
         save_presets_to_file(settings)
-        
+        _autosave_settings(context)
+
         return {'FINISHED'}
 
 # 操作符：应用预设
@@ -676,8 +969,9 @@ class NODE_OT_apply_gradient_preset(bpy.types.Operator):
         settings.active_preset_index = idx
         settings.last_applied_preset_index = idx  # 记录最后应用的预设
         
-        # 不自动保存全局设置，由用户手动保存
-        
+        # 自动保存当前应用结果
+        _autosave_settings(context)
+
         return {'FINISHED'}
 
 # 操作符：手动保存设置
@@ -718,6 +1012,7 @@ class NODE_OT_delete_gradient_preset(bpy.types.Operator):
         # 只保存预设到文件（预设操作应该保存，但全局设置不自动保存）
         try:
             save_presets_to_file(settings)
+            _autosave_settings(context)
         except Exception as e:
             print(f"删除预设时出错: {e}")
             import traceback
@@ -741,20 +1036,24 @@ class NODE_PT_colorful_connections_panel(bpy.types.Panel):
         settings = scene.colorful_connections_settings
 
         col = layout.column()
-        
+
         # 启用/禁用开关
         col.prop(settings, "enable_colorful_connections")
-        
+
+        box_general = col.box()
+        box_general.label(text="基础设置:", icon='PREFERENCES')
+        box_general.prop(settings, "connection_color_type", text="颜色类型")
+        box_general.prop(settings, "overall_opacity")
+
         col.separator()
-        
+
         # --- 预设管理区域（移到顶层） ---
         box_preset = col.box()
         box_preset.label(text="预设方案:", icon='PRESET')
-        
+        preset_col = box_preset.column(align=True)
+
         if len(settings.gradient_presets) > 0:
-            # 预设列表和操作按钮
-            split = box_preset.split(factor=0.7)
-            split.template_list(
+            preset_col.template_list(
                 "UI_UL_gradient_preset_list",
                 "",
                 settings,
@@ -763,18 +1062,18 @@ class NODE_PT_colorful_connections_panel(bpy.types.Panel):
                 "active_preset_index",
                 rows=2
             )
-            
-            col_presets = split.column(align=True)
-            col_presets.operator("node.apply_gradient_preset", text="应用", icon='PLAY')
-            col_presets.operator("node.save_gradient_preset", text="保存", icon='FILE_TICK')
-            col_presets.operator("node.delete_gradient_preset", text="删除", icon='TRASH')
-            
+
+            button_col = preset_col.column(align=True)
+            button_col.operator("node.apply_gradient_preset", text="应用", icon='PLAY')
+            button_col.operator("node.save_gradient_preset", text="保存", icon='FILE_TICK')
+            button_col.operator("node.delete_gradient_preset", text="删除", icon='TRASH')
+
             # 如果有预设，默认应用第一个（如果是首次加载）
             if settings.active_preset_index >= 0 and settings.active_preset_index < len(settings.gradient_presets):
                 # 自动应用当前选中的预设（如果需要）
                 pass
         else:
-            box_preset.operator("node.save_gradient_preset", text="保存当前为预设", icon='FILE_TICK')
+            preset_col.operator("node.save_gradient_preset", text="保存当前为预设", icon='FILE_TICK')
         
         col.separator()
         
@@ -823,23 +1122,21 @@ class NODE_PT_colorful_connections_panel(bpy.types.Panel):
         box_constant.label(text="颜色列表 (循环渐变):")
         active_count = settings.gradient_color_count
         colors = settings.gradient_colors
-        
+
         # 注意：不在 draw 方法中修改场景数据，如果颜色不足，只显示已有的颜色
         # 初始化会在注册时或场景加载后完成
-        
-        # 显示颜色列表，每个颜色包含颜色选择器和透明度滑块（同一行）
+
+        # 显示颜色列表，每个颜色包含颜色选择器和透明度滑块
         # 只显示已存在的颜色项，最多显示 active_count 个
         display_count = min(active_count, len(colors))
         for idx in range(display_count):
             # 确保alpha属性存在（兼容旧数据）
             if not hasattr(colors[idx], 'alpha'):
                 colors[idx].alpha = 1.0
-            
-            # 颜色和透明度在同一行，颜色占前2/3，透明度占后1/3
-            row = box_constant.row()
-            split = row.split(factor=0.67)  # 前67%用于颜色
-            split.prop(colors[idx], "color", text=f"颜色 {idx+1}")
-            row.prop(colors[idx], "alpha", text="透明度", slider=True)
+
+            item_col = box_constant.column(align=True)
+            item_col.prop(colors[idx], "color", text=f"颜色 {idx+1}")
+            item_col.prop(colors[idx], "alpha", text="透明度", slider=True)
         
         # 如果颜色不足，显示提示（但不在这里修改场景数据）
         if len(colors) < active_count:
@@ -850,53 +1147,78 @@ class NODE_PT_colorful_connections_panel(bpy.types.Panel):
         # Field（域）类型配色
         box_field = col.box()
         box_field.label(text="域类型 (Field):", icon='PHYSICS')
-        
+
         # 颜色数量控制
         row = box_field.row()
         row.label(text="颜色数量:")
         row.prop(settings, "field_gradient_color_count", text="")
-        
+
         box_field.separator()
-        
+
         # 紧凑的颜色列表
         box_field.label(text="颜色列表 (循环渐变):")
         field_active_count = settings.field_gradient_color_count
         field_colors = settings.field_gradient_colors
-        
+
         # 注意：不在 draw 方法中修改场景数据，如果颜色不足，只显示已有的颜色
         # 初始化会在注册时或场景加载后完成
-        
-        # 显示颜色列表，每个颜色包含颜色选择器和透明度滑块（同一行）
+
+        # 显示颜色列表，每个颜色包含颜色选择器和透明度滑块
         # 只显示已存在的颜色项，最多显示 field_active_count 个
         field_display_count = min(field_active_count, len(field_colors))
         for idx in range(field_display_count):
             # 确保alpha属性存在（兼容旧数据）
             if not hasattr(field_colors[idx], 'alpha'):
                 field_colors[idx].alpha = 1.0
-            
-            # 颜色和透明度在同一行，颜色占前2/3，透明度占后1/3
-            row = box_field.row()
-            split = row.split(factor=0.67)  # 前67%用于颜色
-            split.prop(field_colors[idx], "color", text=f"颜色 {idx+1}")
-            row.prop(field_colors[idx], "alpha", text="透明度", slider=True)
-        
+
+            item_col = box_field.column(align=True)
+            item_col.prop(field_colors[idx], "color", text=f"颜色 {idx+1}")
+            item_col.prop(field_colors[idx], "alpha", text="透明度", slider=True)
+
         # 如果颜色不足，显示提示（但不在这里修改场景数据）
         if len(field_colors) < field_active_count:
             box_field.label(text=f"颜色数量不足，请重新加载插件", icon='ERROR')
+
+        col.separator()
+
+        # Endpoint（端点空心罩）配色
+        box_endpoint = col.box()
+        box_endpoint.label(text="端点空心罩:", icon='MESH_CIRCLE')
+
+        row = box_endpoint.row()
+        row.label(text="颜色数量:")
+        row.prop(settings, "endpoint_gradient_color_count", text="")
+        box_endpoint.prop(settings, "endpoint_overlay_size")
+        box_endpoint.prop(settings, "endpoint_overlay_thickness")
+
+        box_endpoint.separator()
+        box_endpoint.label(text="颜色列表 (循环渐变):")
+        endpoint_active_count = settings.endpoint_gradient_color_count
+        endpoint_colors = settings.endpoint_gradient_colors
+
+        endpoint_display_count = min(endpoint_active_count, len(endpoint_colors))
+        for idx in range(endpoint_display_count):
+            if not hasattr(endpoint_colors[idx], 'alpha'):
+                endpoint_colors[idx].alpha = 1.0
+
+            item_col = box_endpoint.column(align=True)
+            item_col.prop(endpoint_colors[idx], "color", text=f"颜色 {idx+1}")
+            item_col.prop(endpoint_colors[idx], "alpha", text="透明度", slider=True)
+
+        if len(endpoint_colors) < endpoint_active_count:
+            box_endpoint.label(text=f"颜色数量不足，请重新加载插件", icon='ERROR')
         
         col.separator()
         col.label(text="外观设置:")
         col.prop(settings, "line_thickness")
         col.prop(settings, "node_border_thickness")
         col.prop(settings, "animation_speed")
-        col.prop(settings, "overall_opacity")
-        
+
         col.separator()
         col.label(text="底层背景:")
-        row_backing = col.row()
-        split = row_backing.split(factor=0.67)  # 前67%用于颜色
-        split.prop(settings, "backing_color_rgb", text="颜色")
-        row_backing.prop(settings, "backing_color_alpha", text="透明度", slider=True)
+        backing_col = col.column(align=True)
+        backing_col.prop(settings, "backing_color_rgb", text="颜色")
+        backing_col.prop(settings, "backing_color_alpha", text="透明度", slider=True)
         
         col.separator()
         
@@ -926,215 +1248,35 @@ def on_load_post(dummy):
     # 使用延迟执行，确保场景完全加载
     def init_after_load():
         try:
-            # 检查是否可以安全地访问场景
-            if not hasattr(bpy, 'data') or not hasattr(bpy.data, 'scenes'):
-                return None
-            
-            # 获取所有场景（使用 bpy.data.scenes 而不是 bpy.context.scene）
-            scenes = bpy.data.scenes
-            if not scenes:
-                return None
-            
-            # 遍历所有场景，但主要处理当前活动场景
-            scene = None
-            try:
-                # 尝试获取 context 中的场景（如果可用）
-                if hasattr(bpy, 'context') and hasattr(bpy.context, 'scene'):
-                    try:
-                        scene = bpy.context.scene
-                    except:
-                        pass
-            except:
-                pass
-            
-            # 如果无法从 context 获取，使用第一个场景
-            if not scene or not hasattr(scene, 'colorful_connections_settings'):
-                if scenes:
-                    scene = scenes[0]
-            
-            if not scene or not hasattr(scene, 'colorful_connections_settings'):
-                return None
-            
-            # 检查场景是否可写（避免在不安全上下文中修改）
-            try:
-                # 尝试只读访问来测试场景是否可用
-                _ = scene.name
-                settings = scene.colorful_connections_settings
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"场景不可访问: {e}")
-                return None
-            
-            # 从插件目录重新加载预设和设置（不从场景读取）
-            try:
-                load_presets_from_file(settings)
-            except Exception as e:
-                print(f"加载预设失败: {e}")
-                import traceback
-                traceback.print_exc()
-            
-            try:
-                load_global_settings(settings)
-            except Exception as e:
-                print(f"加载全局设置失败: {e}")
-                import traceback
-                traceback.print_exc()
-            
-            # 如果颜色为空，设置默认值（使用安全的方式）
-            try:
-                if len(settings.gradient_colors) == 0:
-                    # 设置颜色数量会触发 _update_color_count，此时在timer中是安全的
-                    settings.gradient_color_count = 5
-                    # 额外强制更新一次，以防之前的 update 被 AttributeErr 忽略
-                    settings._update_color_count()
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"设置gradient_color_count失败: {e}")
-            
-            try:
-                if len(settings.field_gradient_colors) == 0:
-                    settings.field_gradient_color_count = 5
-                    # 额外强制更新一次
-                    settings._update_field_color_count()
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"设置field_gradient_color_count失败: {e}")
-            
-            # 如果有预设，尝试应用（使用安全的方式）
-            try:
-                if len(settings.gradient_presets) > 0:
-                    preset_index = getattr(settings, 'last_applied_preset_index', -1)
-                    if preset_index < 0 or preset_index >= len(settings.gradient_presets):
-                        preset_index = 0
-                    
-                    if len(settings.gradient_colors) == 0 and preset_index < len(settings.gradient_presets):
-                        preset = settings.gradient_presets[preset_index]
-                        # 安全地清空和添加颜色
-                        settings.gradient_colors.clear()
-                        for preset_color in preset.colors:
-                            new_color = settings.gradient_colors.add()
-                            new_color.color = preset_color.color[:]
-                            new_color.alpha = getattr(preset_color, 'alpha', 1.0)
-                        settings.gradient_color_count = len(preset.colors)
-                        settings.active_preset_index = preset_index
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"应用预设失败: {e}")
+            _initialize_scene_settings()
         except Exception as e:
             print(f"加载后初始化失败: {e}")
             import traceback
             traceback.print_exc()
         return None  # timer 只执行一次
-    
+
     # 延迟0.5秒执行，确保场景完全加载
     bpy.app.timers.register(init_after_load, first_interval=0.5)
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
-    
+
     bpy.types.Scene.colorful_connections_settings = bpy.props.PointerProperty(type=ColorfulConnectionsSettings)
-    
+
     # 注册场景加载后的回调
     if on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(on_load_post)
-    
+
     # 初始化默认颜色和加载设置（插件启用时）
     def init_default_colors():
         try:
-            # 安全地获取场景
-            scene = None
-            try:
-                if hasattr(bpy, 'context') and hasattr(bpy.context, 'scene'):
-                    scene = bpy.context.scene
-            except:
-                # 如果 context 不可用，尝试从 bpy.data.scenes 获取
-                if hasattr(bpy, 'data') and hasattr(bpy.data, 'scenes') and bpy.data.scenes:
-                    scene = bpy.data.scenes[0]
-            
-            if not scene or not hasattr(scene, 'colorful_connections_settings'):
-                return
-            
-            try:
-                settings = scene.colorful_connections_settings
-            except (AttributeError, RuntimeError, ReferenceError):
-                return
-            
-            # 从插件目录加载预设（不从场景读取）
-            try:
-                load_presets_from_file(settings)
-            except Exception as e:
-                print(f"加载预设失败: {e}")
-                import traceback
-                traceback.print_exc()
-            
-            # 从插件目录加载全局设置（不从场景读取）
-            try:
-                load_global_settings(settings)
-            except Exception as e:
-                print(f"加载全局设置失败: {e}")
-                import traceback
-                traceback.print_exc()
-            
-            # 如果颜色为空，设置默认值
-            try:
-                if len(settings.gradient_colors) == 0:
-                    settings.gradient_color_count = 5  # 这会触发 _update_color_count
-                    settings._update_color_count() # 确保触发
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"设置gradient_color_count失败: {e}")
-            
-            # 如果Field颜色为空，设置默认值
-            try:
-                if len(settings.field_gradient_colors) == 0:
-                    settings.field_gradient_color_count = 5  # 这会触发 _update_field_color_count
-                    settings._update_field_color_count() # 确保触发
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"设置field_gradient_color_count失败: {e}")
-            
-            # 预设加载优先级：最后应用的 > 最后保存的 > 第一个 > 默认值
-            try:
-                if len(settings.gradient_presets) > 0:
-                    preset_to_apply = None
-                    preset_index_to_use = -1
-                    
-                    # 优先级1：最后应用的预设
-                    last_applied = getattr(settings, 'last_applied_preset_index', -1)
-                    if last_applied >= 0 and last_applied < len(settings.gradient_presets):
-                        preset_index_to_use = last_applied
-                        preset_to_apply = settings.gradient_presets[last_applied]
-                        settings.active_preset_index = last_applied  # 更新UI显示
-                    # 优先级2：最后保存的预设（active_preset_index）
-                    elif settings.active_preset_index >= 0 and settings.active_preset_index < len(settings.gradient_presets):
-                        preset_index_to_use = settings.active_preset_index
-                        preset_to_apply = settings.gradient_presets[settings.active_preset_index]
-                        # active_preset_index 已经正确，无需更新
-                    # 优先级3：第一个预设
-                    else:
-                        preset_index_to_use = 0
-                        preset_to_apply = settings.gradient_presets[0]
-                        settings.active_preset_index = 0
-                    
-                    # 如果找到有效的预设，且当前颜色为空，则应用它
-                    if preset_to_apply and len(settings.gradient_colors) == 0:
-                        try:
-                            # 应用预设颜色
-                            settings.gradient_colors.clear()
-                            for preset_color in preset_to_apply.colors:
-                                new_color = settings.gradient_colors.add()
-                                new_color.color = preset_color.color[:]
-                                new_color.alpha = getattr(preset_color, 'alpha', 1.0)
-                            settings.gradient_color_count = len(preset_to_apply.colors)
-                            settings.active_preset_index = preset_index_to_use
-                            settings.last_applied_preset_index = preset_index_to_use
-                            print(f"已自动应用预设: {preset_to_apply.name} (索引: {preset_index_to_use})")
-                        except Exception as e:
-                            print(f"自动应用预设失败: {e}")
-                            import traceback
-                            traceback.print_exc()
-            except (AttributeError, RuntimeError, ReferenceError) as e:
-                print(f"处理预设失败: {e}")
+            _initialize_scene_settings(_safe_get_scene())
         except Exception as e:
             print(f"初始化设置失败: {e}")
             import traceback
             traceback.print_exc()
-    
+
     # 延迟初始化
     bpy.app.timers.register(init_default_colors, first_interval=0.1)
 
